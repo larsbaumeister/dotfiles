@@ -91,7 +91,7 @@ set -g tide_php_icon 
 set -g tide_private_mode_bg_color normal
 set -g tide_private_mode_color FFFFFF
 set -g tide_private_mode_icon 󰗹
-set -g tide_prompt_add_newline_before true
+set -g tide_prompt_add_newline_before false
 set -g tide_prompt_color_frame_and_connection 6C6C6C
 set -g tide_prompt_color_separator_same_color 949494
 set -g tide_prompt_icon_connection ' '
