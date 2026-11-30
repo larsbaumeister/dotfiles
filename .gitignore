@@ -1,5 +1,7 @@
 # Never commit secrets or machine state, even if they end up in a package dir
 *.local
+# ...but the ~/.local tree itself is a normal package path
+!/bin/.local/
 *.local.*
 **/credentials*
 **/fish_variables

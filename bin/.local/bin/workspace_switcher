@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+
+# workspace_switcher
+# Fuzzy-find a project directory and switch to (or create) its tmux session.
+# Invoke via tmux: bind-key -n C-o display-popup -E "workspace_switcher"
+
+# --- Defaults ---
+WORKSPACE_DIRS=(~/devel ~/projects)
+WORKSPACE_DEPTH=1
+# Entry: "name:cmd" ; add splits with "|||" and optional @h (side by side) / @v (below, default):
+#   "dev:nvim . ||| @h lazygit ||| @v mvn test"
+# Prefix a command with "~" to prefill it without executing (just press Enter):
+#   "dev:nvim . ||| @v ~mvn test"
+WORKSPACE_WINDOWS=("editor:nvim ." "shell:" "git:lazygit")
+
+# --- Load user config ---
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/workspace_switcher/config"
+[[ -f "$CONFIG" ]] && source "$CONFIG"
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+# --- Dependency checks ---
+for cmd in fzf tmux; do
+    if ! command -v "$cmd" &>/dev/null; then
+        echo "workspace_switcher: $cmd is not installed" >&2
+        exit 1
+    fi
+done
+
+# --- Derive a tmux session name from a directory path ---
+# Uses the last two path components: ~/devel/myproject -> devel/myproject
+session_name() {
+    local dir="${1%/}"
+    local base parent
+    base=$(basename "$dir")
+    parent=$(basename "$(dirname "$dir")")
+    if [[ "$(dirname "$dir")" == "/" || "$parent" == "." ]]; then
+        echo "${base//[.:]/_}"
+    else
+        echo "${parent//[.:]/_}/${base//[.:]/_}"
+    fi
+}
+
+# --- Strip leading and trailing whitespace ---
+trim() {
+    local s="$1"
+    # ${s%%[![:space:]]*}: longest suffix starting at the first non-space char,
+    # removed -> leaves only the leading whitespace, which "#" then strips.
+    s="${s#"${s%%[![:space:]]*}"}"
+    # ${s##*[![:space:]]}: everything after the last non-space char (trailing whitespace).
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# --- Run a command in a tmux target (no-op if empty) ---
+# A leading "~" only types the command (prefilled, no Enter) so you can run it yourself.
+run_in() {
+    local cmd="$2"
+    if [[ "$cmd" == "~"* ]]; then
+        cmd="$(trim "${cmd#\~}")"
+        [[ -n "$cmd" ]] && tmux send-keys -t "$1" -l "$cmd"
+    else
+        [[ -n "$cmd" ]] && tmux send-keys -t "$1" "$cmd" Enter
+    fi
+}
+
+# --- Fill a window with panes ---
+# Spec: "cmd1 ||| @h cmd2 ||| @v cmd3"
+# Panes are separated by "|||". Every pane after the first is split off the
+# previously created pane; the optional prefix "@h" (side by side) or "@v"
+# (below, default) selects the direction. An optional number after it sets the
+# new pane's size in percent, e.g. "@v30".
+setup_panes() {
+    local target="$1" dir="$2" spec="$3"
+    local -a panes
+    local first_pane pane_id dir_flag part
+    local -a size_args
+
+    first_pane=$(tmux display-message -p -t "$target" '#{pane_id}')
+    mapfile -t panes <<< "${spec//|||/$'\n'}"
+
+    run_in "$first_pane" "$(trim "${panes[0]}")"
+    pane_id="$first_pane"
+
+    for part in "${panes[@]:1}"; do
+        part="$(trim "$part")"
+        dir_flag="-v"
+        size_args=()
+        # Matches an optional pane prefix at the start of the part:
+        #   ^@          literal "@" marking a layout prefix
+        #   ([hv])      [1] direction: h = side by side, v = below
+        #   ([0-9]*)    [2] optional size in percent (empty = tmux default)
+        #   ([[:space:]]|$)  prefix must end at whitespace or end of string,
+        #                    so "@hfoo" is not mistaken for a prefix
+        # BASH_REMATCH[0] is the whole prefix, which is stripped from the command.
+        if [[ "$part" =~ ^@([hv])([0-9]*)([[:space:]]|$) ]]; then
+            dir_flag="-${BASH_REMATCH[1]}"
+            [[ -n "${BASH_REMATCH[2]}" ]] && size_args=(-l "${BASH_REMATCH[2]}%")
+            part="${part#"${BASH_REMATCH[0]}"}"
+        fi
+        pane_id=$(tmux split-window "$dir_flag" "${size_args[@]}" -P -F '#{pane_id}' -t "$pane_id" -c "$dir")
+        run_in "$pane_id" "$(trim "$part")"
+    done
+
+    tmux select-pane -t "$first_pane"
+}
+
+# --- Create a new tmux session with configured windows ---
+# Entry format: "name:cmd" or "name:cmd ||| @h cmd2 ||| @v cmd3"
+# Only the first window is built synchronously so the switch is instant; the
+# remaining windows are created in the background (their shells/tools start
+# while you already work in the first window).
+create_window() {
+    local session="$1" dir="$2" entry="$3" first="$4"
+    local win_name="${entry%%:*}" win_cmd="${entry#*:}"
+    if [[ -n "$first" ]]; then
+        tmux new-session -d -s "$session" -n "$win_name" -c "$dir"
+    else
+        tmux new-window -d -t "$session:" -n "$win_name" -c "$dir"
+    fi
+    setup_panes "$session:$win_name" "$dir" "$win_cmd"
+}
+
+create_session() {
+    local session="$1" dir="$2"
+    local entry
+
+    create_window "$session" "$dir" "${WORKSPACE_WINDOWS[0]}" first
+    tmux select-window -t "$session:${WORKSPACE_WINDOWS[0]%%:*}"
+
+    if [[ ${#WORKSPACE_WINDOWS[@]} -gt 1 ]]; then
+        tmux run-shell -b "$(printf '%q ' "$SELF" --rest "$session" "$dir")"
+    fi
+}
+
+# --- Subcommand "--rest": build remaining windows (run by the tmux server, outlives the popup) ---
+cmd_rest() {
+    local session="$1" dir="$2" entry
+    [[ -f "$dir/.workspace_switcher_config" ]] && source "$dir/.workspace_switcher_config"
+    for entry in "${WORKSPACE_WINDOWS[@]:1}"; do
+        create_window "$session" "$dir" "$entry"
+    done
+}
+
+# --- Collect candidate directories (one per line) ---
+list_candidates() {
+    local base
+    for base in "${WORKSPACE_DIRS[@]}"; do
+        base="${base/#\~/$HOME}"
+        [[ -d "$base" ]] || continue
+        if [[ "$WORKSPACE_DEPTH" -eq 0 ]]; then
+            echo "$base"
+        else
+            find "$base" -mindepth 1 -maxdepth "$WORKSPACE_DEPTH" -type d 2>/dev/null | sort
+        fi
+    done
+}
+
+# --- Fuzzy-pick a directory; active sessions are marked with "*" ---
+# Prints the chosen directory, or nothing if cancelled.
+pick_directory() {
+    local -a candidates display_list
+    local -A active=()
+    local dir name selection
+
+    mapfile -t candidates < <(list_candidates)
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        echo "workspace_switcher: no directories found. Check WORKSPACE_DIRS in $CONFIG" >&2
+        return 1
+    fi
+
+    while IFS= read -r name; do
+        active["$name"]=1
+    done < <(tmux list-sessions -F "#{session_name}" 2>/dev/null)
+
+    for dir in "${candidates[@]}"; do
+        name=$(session_name "$dir")
+        if [[ -n "${active[$name]:-}" ]]; then
+            display_list+=("* $dir")
+        else
+            display_list+=("  $dir")
+        fi
+    done
+
+    selection=$(printf '%s\n' "${display_list[@]}" | fzf \
+        --color=16 \
+        --prompt="workspace > " \
+        --header="* = active tmux session" \
+        --layout=reverse) || return 0
+
+    # Strip the two-character marker prefix ("* " or "  ")
+    printf '%s\n' "${selection:2}"
+}
+
+# --- Move the user into the session (attach when not inside tmux) ---
+enter_session() {
+    if [[ -n "${TMUX:-}" ]]; then
+        tmux switch-client -t "=$1"
+    else
+        tmux attach-session -t "=$1"
+    fi
+}
+
+# --- Default command: pick a directory, then switch to or create its session ---
+cmd_switch() {
+    local chosen_dir session
+    chosen_dir=$(pick_directory) || exit 1
+    [[ -z "$chosen_dir" ]] && return 0
+    session=$(session_name "$chosen_dir")
+
+    if ! tmux has-session -t "=$session" 2>/dev/null; then
+        # Per-project override: <project>/.workspace_switcher_config may redefine WORKSPACE_WINDOWS
+        local project_config="$chosen_dir/.workspace_switcher_config"
+        [[ -f "$project_config" ]] && source "$project_config"
+        create_session "$session" "$chosen_dir"
+    fi
+
+    enter_session "$session"
+}
+
+main() {
+    case "${1:-}" in
+        --rest) shift; cmd_rest "$@" ;;
+        "")     cmd_switch ;;
+        *)      echo "usage: workspace_switcher [--rest <session> <dir>]" >&2; exit 2 ;;
+    esac
+}
+
+main "$@"
