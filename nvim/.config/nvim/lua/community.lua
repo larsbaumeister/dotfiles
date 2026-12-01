@@ -9,6 +9,8 @@ return {
   { import = "astrocommunity.colorscheme.kanagawa-nvim" },
   { import = "astrocommunity.pack.typescript" },
   { import = "astrocommunity.pack.svelte" },
+  { import = "astrocommunity.pack.html-css" },
+  { import = "astrocommunity.pack.tailwindcss" },
   { import = "astrocommunity.pack.java" },
   { import = "astrocommunity.pack.spring-boot" },
 

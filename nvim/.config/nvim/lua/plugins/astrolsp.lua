@@ -44,6 +44,14 @@ return {
     -- client specific configuration can also go in `lsp/` in your configuration root (see `:h lsp-config`)
     config = {
       -- ["*"] = { capabilities = {} }, -- modify default LSP client settings such as capabilities
+      -- Tailwind v4 uses @theme, @custom-variant, @apply, ... which cssls doesn't know
+      cssls = {
+        settings = {
+          css = { lint = { unknownAtRules = "ignore" } },
+          scss = { lint = { unknownAtRules = "ignore" } },
+          less = { lint = { unknownAtRules = "ignore" } },
+        },
+      },
     },
     -- customize how language servers are attached
     handlers = {
